@@ -62,8 +62,8 @@ const uint32_t MS_VENTANA  = 10000;
 const uint32_t MS_ANTIRREB = 60;
 const uint32_t MS_PITIDO   = 180;
 const uint32_t MS_SILENCIO = 320;
-const uint16_t ANG_CERRADO = 0;
-const uint16_t ANG_ABIERTO = 90;
+const uint16_t ANG_CERRADO = 90;
+const uint16_t ANG_ABIERTO = 0;
 const bool LUCES_EN_ALARMA = true;
 
 // =====================================================================

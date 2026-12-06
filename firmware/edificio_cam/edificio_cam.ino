@@ -24,14 +24,14 @@
 
 // ------------------------- CONFIGURACIÓN ----------------------------
 const char* WIFI_SSID = "MIRANDA_2.4G";
-const char* WIFI_PASS = "TU_CLAVE_WIFI";
+const char* WIFI_PASS = "60779890@_";
 
 const char* SUPABASE_URL = "https://rhaghiqzzwqhnrdkkufi.supabase.co";
 const char* SUPABASE_KEY = "sb_publishable_2C-Qh87Cix4vxdzJrWHbKg_wE7gdvts";
 
 const char* DEVICE_ID    = "esp32-cam";
 const char* DEVICE_EMAIL = "dispositivo@casa.local";
-const char* DEVICE_PASS  = "TU_CLAVE_DISPOSITIVO";
+const char* DEVICE_PASS  = "edificioiot2026";
 
 const uint32_t SEGUNDOS_FOTO = 10;   // cada cuánto sube una foto
 
