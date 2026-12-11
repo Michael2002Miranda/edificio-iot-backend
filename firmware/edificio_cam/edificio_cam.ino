@@ -1,18 +1,15 @@
 /* =====================================================================
- *  EDIFICIO LOS ÁLAMOS · ESP32-CAM (modo nube)
+ *  EDIFICIO LOS ÁLAMOS · ESP32-CAM (versión corregida)
  * ---------------------------------------------------------------------
- *  Hace tres cosas:
- *    1. Sube una foto a Supabase Storage cada 10 s (bucket "camara").
- *    2. Sirve /stream (MJPEG) en el puerto 81 para la red local.
- *    3. Sirve /capture (JPEG) en el puerto 80.
+ *  La red (login + subida de la foto) corre en una tarea de FreeRTOS con
+ *  20 KB de pila. El loop normal solo vigila el WiFi. Así el handshake
+ *  TLS no desborda la pila de 8 KB del loop y la placa no se reinicia.
  *
  *  AJUSTES DEL IDE
  *    Placa: AI Thinker ESP32-CAM
  *    Partition Scheme: Huge APP (3MB No OTA/1MB SPIFFS)
  *    PSRAM: Enabled
  *    Upload Speed: 115200
- *
- *  CARGA: Upload; si queda en "Connecting...", IO0/BOOT + RST.
  * ===================================================================== */
 
 #include "esp_camera.h"
@@ -21,19 +18,21 @@
 #include <HTTPClient.h>
 #include <ESPmDNS.h>
 #include "esp_http_server.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 // ------------------------- CONFIGURACIÓN ----------------------------
-const char* WIFI_SSID = "MIRANDA_2.4G";
-const char* WIFI_PASS = "60779890@_";
+const char* WIFI_SSID = "iPhone de Michael";
+const char* WIFI_PASS = "michael2002";
 
 const char* SUPABASE_URL = "https://rhaghiqzzwqhnrdkkufi.supabase.co";
 const char* SUPABASE_KEY = "sb_publishable_2C-Qh87Cix4vxdzJrWHbKg_wE7gdvts";
 
-const char* DEVICE_ID    = "esp32-cam";
 const char* DEVICE_EMAIL = "dispositivo@casa.local";
 const char* DEVICE_PASS  = "edificioiot2026";
 
-const uint32_t SEGUNDOS_FOTO = 10;   // cada cuánto sube una foto
+const uint32_t SEGUNDOS_FOTO = 5;
+const bool     SERVIDORES_HTTP = true;   // stream/captura en la red local
 
 // ------------------------- PINES AI-THINKER -------------------------
 #define PWDN_GPIO_NUM     32
@@ -53,7 +52,6 @@ const uint32_t SEGUNDOS_FOTO = 10;   // cada cuánto sube una foto
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-// Orientación de la imagen (1 = activado)
 #define CAM_VFLIP   1
 #define CAM_HMIRROR 1
 
@@ -70,6 +68,8 @@ String   sbToken = "";
 uint32_t sbExp = 0;
 uint32_t tFoto = 0;
 uint32_t tLatido = 0;
+uint32_t tLogin = 0;
+uint32_t tReconexion = 0;
 
 // =====================================================================
 bool iniciarCamara() {
@@ -119,20 +119,39 @@ bool iniciarCamara() {
     Serial.printf("[CAM] Error: 0x%x\n", err);
     return false;
   }
-
   sensor_t *s = esp_camera_sensor_get();
   s->set_vflip(s, CAM_VFLIP);
   s->set_hmirror(s, CAM_HMIRROR);
   return true;
 }
 
-// =====================================================================
+bool conectarWiFi(uint32_t timeoutMs) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  uint32_t inicio = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - inicio < timeoutMs) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[WIFI] IP: %s\n", WiFi.localIP().toString().c_str());
+    return true;
+  }
+  Serial.println("[WIFI] no conecto");
+  return false;
+}
+
 bool sbLogin() {
   WiFiClientSecure c; c.setInsecure();
   HTTPClient h;
   String url = String(SUPABASE_URL) + "/auth/v1/token?grant_type=password";
   if (!h.begin(c, url)) return false;
-  h.setTimeout(8000);
+  h.setTimeout(10000);
   h.addHeader("apikey", SUPABASE_KEY);
   h.addHeader("Content-Type", "application/json");
 
@@ -141,8 +160,10 @@ bool sbLogin() {
   int code = h.POST(body);
   String resp = h.getString();
   h.end();
+
   if (code != 200) {
-    Serial.printf("[SB] login %d\n", code);
+    Serial.printf("[SB] login %d (%s) rssi=%d heap=%u\n",
+                  code, h.errorToString(code).c_str(), WiFi.RSSI(), ESP.getFreeHeap());
     return false;
   }
 
@@ -152,6 +173,7 @@ bool sbLogin() {
   int f = resp.indexOf('"', p);
   sbToken = resp.substring(p, f);
   sbExp = millis() + 3000UL * 1000UL;
+  Serial.println("[SB] conectado");
   return true;
 }
 
@@ -161,7 +183,10 @@ bool subirFoto() {
   }
 
   camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb) return false;
+  if (!fb) {
+    Serial.println("[CAM] sin frame");
+    return false;
+  }
 
   WiFiClientSecure c; c.setInsecure();
   HTTPClient h;
@@ -177,9 +202,14 @@ bool subirFoto() {
     h.addHeader("cache-control", "no-store");
 
     int code = h.POST(fb->buf, fb->len);
+    String resp = h.getString();
     Serial.printf("[CAM] subida %d (%u bytes)\n", code, fb->len);
+    if (code < 200 || code >= 300) {
+      Serial.print("[CAM] respuesta: ");
+      Serial.println(resp);
+    }
     ok = (code >= 200 && code < 300);
-    if (code == 401) sbToken = "";
+    if (code == 401 || code < 0) sbToken = "";
     h.end();
   }
 
@@ -192,12 +222,36 @@ void latido() {
   WiFiClientSecure c; c.setInsecure();
   HTTPClient h;
   if (!h.begin(c, String(SUPABASE_URL) + "/rest/v1/rpc/latido")) return;
-  h.setTimeout(6000);
+  h.setTimeout(8000);
   h.addHeader("apikey", SUPABASE_KEY);
   h.addHeader("Authorization", "Bearer " + sbToken);
   h.addHeader("Content-Type", "application/json");
-  h.POST(String("{\"p_dispositivo\":\"") + DEVICE_ID + "\",\"p_version\":\"2.0\"}");
+  int code = h.POST(String("{\"p_dispositivo\":\"esp32-cam\",\"p_version\":\"2.0\"}"));
+  if (code < 200) Serial.printf("[SB] latido %d\n", code);
   h.end();
+}
+
+// ---------------- tarea de red (pila grande) ------------------------
+void tareaNube(void *param) {
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED) {
+      if (sbToken.length() == 0 && millis() - tLogin > 5000) {
+        tLogin = millis();
+        sbLogin();
+      }
+      if (sbToken.length() > 0) {
+        if (millis() - tFoto > SEGUNDOS_FOTO * 1000UL) {
+          tFoto = millis();
+          if (!subirFoto()) tFoto = millis() - 7000;
+        }
+        if (millis() - tLatido > 60000) {
+          tLatido = millis();
+          latido();
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
 }
 
 // =====================================================================
@@ -205,7 +259,7 @@ static esp_err_t index_handler(httpd_req_t *req) {
   const char* html =
     "<!doctype html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>Camara · Edificio Los Alamos</title>"
+    "<title>Camara</title>"
     "<style>body{margin:0;background:#0b1020;color:#e8ecff;font-family:system-ui;"
     "display:flex;flex-direction:column;align-items:center;gap:14px;padding:20px}"
     "img{max-width:100%;border-radius:12px;border:1px solid #2a355c}"
@@ -255,66 +309,53 @@ void setup() {
   delay(500);
   Serial.println();
   Serial.println("=== ESP32-CAM · EDIFICIO LOS ALAMOS ===");
+  Serial.println("CAM 3.0 · red en tarea aparte");
 
-  iniciarCamara();
-
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-  Serial.print("[WIFI] Conectando");
-  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("[WIFI] IP: ");
-    Serial.println(WiFi.localIP());
-    if (MDNS.begin("camara")) Serial.println("[MDNS] http://camara.local");
+  if (!iniciarCamara()) {
+    Serial.println("[CAM] revisar la cinta y la alimentacion");
   }
 
-  httpd_config_t cfg1 = HTTPD_DEFAULT_CONFIG();
-  cfg1.server_port = 80;
-  cfg1.ctrl_port   = 32768;
-  httpd_uri_t uri_index   = { "/",        HTTP_GET, index_handler,   NULL };
-  httpd_uri_t uri_capture = { "/capture", HTTP_GET, capture_handler, NULL };
-  if (httpd_start(&servidor, &cfg1) == ESP_OK) {
-    httpd_register_uri_handler(servidor, &uri_index);
-    httpd_register_uri_handler(servidor, &uri_capture);
+  conectarWiFi(20000);
+  Serial.printf("[MEM] heap=%u psram=%u\n", ESP.getFreeHeap(), ESP.getFreePsram());
+
+  if (WiFi.status() == WL_CONNECTED && MDNS.begin("camara")) {
+    Serial.println("[MDNS] http://camara.local");
   }
 
-  httpd_config_t cfg2 = HTTPD_DEFAULT_CONFIG();
-  cfg2.server_port = 81;
-  cfg2.ctrl_port   = 32769;
-  httpd_uri_t uri_stream = { "/stream", HTTP_GET, stream_handler, NULL };
-  if (httpd_start(&servidorStream, &cfg2) == ESP_OK) {
-    httpd_register_uri_handler(servidorStream, &uri_stream);
+  if (SERVIDORES_HTTP) {
+    httpd_config_t cfg1 = HTTPD_DEFAULT_CONFIG();
+    cfg1.server_port = 80;
+    cfg1.ctrl_port   = 32768;
+    cfg1.max_open_sockets = 2;
+    cfg1.lru_purge_enable = true;
+    httpd_uri_t uri_index   = { "/",        HTTP_GET, index_handler,   NULL };
+    httpd_uri_t uri_capture = { "/capture", HTTP_GET, capture_handler, NULL };
+    if (httpd_start(&servidor, &cfg1) == ESP_OK) {
+      httpd_register_uri_handler(servidor, &uri_index);
+      httpd_register_uri_handler(servidor, &uri_capture);
+    }
+
+    httpd_config_t cfg2 = HTTPD_DEFAULT_CONFIG();
+    cfg2.server_port = 81;
+    cfg2.ctrl_port   = 32769;
+    cfg2.max_open_sockets = 2;
+    cfg2.lru_purge_enable = true;
+    httpd_uri_t uri_stream = { "/stream", HTTP_GET, stream_handler, NULL };
+    if (httpd_start(&servidorStream, &cfg2) == ESP_OK) {
+      httpd_register_uri_handler(servidorStream, &uri_stream);
+    }
   }
 
-  sbLogin();
-  subirFoto();
-  tFoto = millis();
-  tLatido = millis();
+  xTaskCreatePinnedToCore(tareaNube, "nube", 20480, NULL, 1, NULL, 0);
 }
 
 void loop() {
   if (WiFi.status() != WL_CONNECTED) {
-    WiFi.reconnect();
-    delay(3000);
-    return;
+    if (millis() - tReconexion > 10000) {
+      tReconexion = millis();
+      Serial.println("[WIFI] reconectando...");
+      WiFi.reconnect();
+    }
   }
-
-  if (millis() - tFoto > SEGUNDOS_FOTO * 1000UL) {
-    tFoto = millis();
-    subirFoto();
-  }
-
-  if (millis() - tLatido > 60000) {
-    tLatido = millis();
-    latido();
-  }
-
-  delay(100);
+  delay(200);
 }
